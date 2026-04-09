@@ -33,6 +33,7 @@ const baseAgent = {
 const mockAgentService = vi.hoisted(() => ({
   getById: vi.fn(),
   create: vi.fn(),
+  update: vi.fn(),
   updatePermissions: vi.fn(),
   getChainOfCommand: vi.fn(),
   resolveByReference: vi.fn(),
@@ -77,6 +78,8 @@ const mockSecretService = vi.hoisted(() => ({
 const mockAgentInstructionsService = vi.hoisted(() => ({
   materializeManagedBundle: vi.fn(),
 }));
+const mockLoadDefaultAgentInstructionsBundle = vi.hoisted(() => vi.fn());
+const mockResolveDefaultAgentInstructionsBundleRole = vi.hoisted(() => vi.fn());
 const mockCompanySkillService = vi.hoisted(() => ({
   listRuntimeSkillEntries: vi.fn(),
   resolveRequestedSkillKeys: vi.fn(),
@@ -113,23 +116,30 @@ function registerServiceMocks() {
   }));
 }
 
-function createDbStub() {
+vi.mock("../services/default-agent-instructions.js", () => ({
+  loadDefaultAgentInstructionsBundle: mockLoadDefaultAgentInstructionsBundle,
+  resolveDefaultAgentInstructionsBundleRole: mockResolveDefaultAgentInstructionsBundleRole,
+}));
+
+function createDbStub(organizationMode: "company" | "team" = "company") {
   return {
     select: vi.fn().mockReturnValue({
       from: vi.fn().mockReturnValue({
-        where: vi.fn().mockReturnValue({
-          then: vi.fn().mockResolvedValue([{
+        where: vi.fn().mockResolvedValue([{
             id: companyId,
             name: "Paperclip",
+            organizationMode,
             requireBoardApprovalForNewAgents: false,
           }]),
-        }),
       }),
     }),
   };
 }
 
-async function createApp(actor: Record<string, unknown>) {
+async function createApp(
+  actor: Record<string, unknown>,
+  options?: { organizationMode?: "company" | "team" },
+) {
   const [{ agentRoutes }, { errorHandler }] = await Promise.all([
     import("../routes/agents.js"),
     import("../middleware/index.js"),
@@ -140,7 +150,7 @@ async function createApp(actor: Record<string, unknown>) {
     (req as any).actor = actor;
     next();
   });
-  app.use("/api", agentRoutes(createDbStub() as any));
+  app.use("/api", agentRoutes(createDbStub(options?.organizationMode) as any));
   app.use(errorHandler);
   return app;
 }
@@ -155,6 +165,13 @@ describe("agent permission routes", () => {
     mockAgentService.getChainOfCommand.mockResolvedValue([]);
     mockAgentService.resolveByReference.mockResolvedValue({ ambiguous: false, agent: baseAgent });
     mockAgentService.create.mockResolvedValue(baseAgent);
+    mockAgentService.update.mockImplementation(async (_id: string, patch: Record<string, unknown>) => ({
+      ...baseAgent,
+      ...(patch as Record<string, unknown>),
+      adapterConfig:
+        (patch.adapterConfig as Record<string, unknown> | undefined)
+        ?? baseAgent.adapterConfig,
+    }));
     mockAgentService.updatePermissions.mockResolvedValue(baseAgent);
     mockAccessService.getMembership.mockResolvedValue({
       id: "membership-1",
@@ -185,6 +202,26 @@ describe("agent permission routes", () => {
         },
       }),
     );
+    mockResolveDefaultAgentInstructionsBundleRole.mockImplementation((input: {
+      role: string;
+      organizationMode?: "company" | "team" | null;
+    }) => {
+      if (input.role !== "ceo") return "default";
+      return input.organizationMode === "team" ? "ceo_team" : "ceo";
+    });
+    mockLoadDefaultAgentInstructionsBundle.mockImplementation(async (role: string) => {
+      if (role === "ceo_team") {
+        return {
+          "AGENTS.md": "You are the Team Lead.\n\ntechnical tasks** → Founding Engineer",
+        };
+      }
+      if (role === "ceo") {
+        return {
+          "AGENTS.md": "You are the CEO.\n\ntechnical tasks** → CTO",
+        };
+      }
+      return { "AGENTS.md": "# Agent" };
+    });
     mockCompanySkillService.listRuntimeSkillEntries.mockResolvedValue([]);
     mockCompanySkillService.resolveRequestedSkillKeys.mockImplementation(
       async (_companyId: string, requested: string[]) => requested,
@@ -302,6 +339,43 @@ describe("agent permission routes", () => {
         },
       }),
     );
+  });
+
+  it("uses the team lead default bundle for root agents in team mode", async () => {
+    mockAgentService.create.mockResolvedValue({
+      ...baseAgent,
+      name: "Team Lead",
+      role: "ceo",
+      adapterType: "codex_local",
+      adapterConfig: {},
+    });
+
+    const app = await createApp({
+      type: "board",
+      userId: "board-user",
+      source: "local_implicit",
+      isInstanceAdmin: true,
+      companyIds: [companyId],
+    }, { organizationMode: "team" });
+
+    const res = await request(app)
+      .post(`/api/companies/${companyId}/agents`)
+      .send({
+        name: "Team Lead",
+        role: "ceo",
+        adapterType: "codex_local",
+        adapterConfig: {},
+      });
+
+    expect(res.status).toBe(201);
+    expect(mockResolveDefaultAgentInstructionsBundleRole).toHaveBeenCalledWith({
+      role: "ceo",
+      organizationMode: "team",
+    });
+    expect(mockLoadDefaultAgentInstructionsBundle).toHaveBeenCalledWith("ceo_team");
+    const bundleFiles = mockAgentInstructionsService.materializeManagedBundle.mock.calls[0]?.[1];
+    expect(bundleFiles["AGENTS.md"]).toContain("You are the Team Lead.");
+    expect(bundleFiles["AGENTS.md"]).toContain("technical tasks** → Founding Engineer");
   });
 
   it("exposes explicit task assignment access on agent detail", async () => {
