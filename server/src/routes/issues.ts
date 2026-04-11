@@ -382,6 +382,23 @@ export function issueRoutes(
     return null;
   }
 
+  async function trustedRunIdForUpdateClearance(req: Request, runId: string | null, companyId?: string | null) {
+    if (!runId) return null;
+    if (req.actor.type === "agent") {
+      if (!req.actor.agentId) return null;
+      const run = await heartbeat.getRun(runId);
+      if (!run || run.agentId !== req.actor.agentId) return null;
+      if (companyId && run.companyId !== companyId) return null;
+      return runId;
+    }
+    if (req.actor.type === "board" && req.actor.source === "local_implicit") {
+      if (!companyId) return runId;
+      const run = await heartbeat.getRun(runId);
+      return run?.companyId === companyId ? runId : null;
+    }
+    return null;
+  }
+
   async function assertAgentRunCheckoutOwnership(
     req: Request,
     res: Response,
@@ -827,6 +844,7 @@ export function issueRoutes(
     }
 
     const actor = getActorInfo(req);
+    const trustedActorRunId = await trustedRunIdForUpdateClearance(req, actor.runId ?? null, issue.companyId);
     const result = await documentsSvc.upsertIssueDocument({
       issueId: issue.id,
       key: keyParsed.data,
@@ -837,7 +855,7 @@ export function issueRoutes(
       baseRevisionId: req.body.baseRevisionId ?? null,
       createdByAgentId: actor.agentId ?? null,
       createdByUserId: actor.actorType === "user" ? actor.actorId : null,
-      createdByRunId: actor.runId ?? null,
+      createdByRunId: trustedActorRunId,
     });
     const doc = result.document;
 
@@ -846,7 +864,7 @@ export function issueRoutes(
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
-      runId: actor.runId,
+      runId: trustedActorRunId,
       action: result.created ? "issue.document_created" : "issue.document_updated",
       entityType: "issue",
       entityId: issue.id,
@@ -1313,6 +1331,7 @@ export function issueRoutes(
     if (!(await assertAgentRunCheckoutOwnership(req, res, existing))) return;
 
     const actor = getActorInfo(req);
+    const trustedActorRunId = await trustedRunIdForUpdateClearance(req, actor.runId ?? null, existing.companyId);
     const isClosed = existing.status === "done" || existing.status === "cancelled";
     const existingRelations =
       Array.isArray(req.body.blockedByIssueIds)
@@ -1354,7 +1373,7 @@ export function issueRoutes(
             actorType: actor.actorType,
             actorId: actor.actorId,
             agentId: actor.agentId,
-            runId: actor.runId,
+            runId: trustedActorRunId,
             action: "heartbeat.cancelled",
             entityType: "heartbeat_run",
             entityId: cancelled.id,
@@ -1431,6 +1450,10 @@ export function issueRoutes(
 
     let issue;
     try {
+      const updateActor = {
+        actorAgentId: actor.agentId ?? null,
+        actorRunId: trustedActorRunId,
+      };
       if (transition.decision && decisionId) {
         const decision = transition.decision;
         issue = await db.transaction(async (tx) => {
@@ -1441,6 +1464,7 @@ export function issueRoutes(
               actorAgentId: actor.agentId ?? null,
               actorUserId: actor.actorType === "user" ? actor.actorId : null,
             },
+            updateActor,
             tx,
           );
           if (!updated) return null;
@@ -1455,7 +1479,7 @@ export function issueRoutes(
             actorUserId: actor.actorType === "user" ? actor.actorId : null,
             outcome: decision.outcome,
             body: decision.body,
-            createdByRunId: actor.runId ?? null,
+            createdByRunId: trustedActorRunId,
           });
 
           return updated;
@@ -1465,7 +1489,7 @@ export function issueRoutes(
           ...updateFields,
           actorAgentId: actor.agentId ?? null,
           actorUserId: actor.actorType === "user" ? actor.actorId : null,
-        });
+        }, updateActor);
       }
     } catch (err) {
       if (err instanceof HttpError && err.status === 422) {
@@ -1507,9 +1531,9 @@ export function issueRoutes(
     }
     await routinesSvc.syncRunStatusForIssue(issue.id);
 
-    if (actor.runId) {
-      await heartbeat.reportRunActivity(actor.runId).catch((err) =>
-        logger.warn({ err, runId: actor.runId }, "failed to clear detached run warning after issue activity"));
+    if (trustedActorRunId) {
+      await heartbeat.reportRunActivity(trustedActorRunId).catch((err) =>
+        logger.warn({ err, runId: trustedActorRunId }, "failed to clear detached run warning after issue activity"));
     }
 
     // Build activity details with previous values for changed fields
@@ -1536,7 +1560,7 @@ export function issueRoutes(
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
-      runId: actor.runId,
+      runId: trustedActorRunId,
       action: "issue.updated",
       entityType: "issue",
       entityId: issue.id,
@@ -1563,7 +1587,7 @@ export function issueRoutes(
           actorType: actor.actorType,
           actorId: actor.actorId,
           agentId: actor.agentId,
-          runId: actor.runId,
+          runId: trustedActorRunId,
           action: "issue.blockers_updated",
           entityType: "issue",
           entityId: issue.id,
@@ -1591,7 +1615,7 @@ export function issueRoutes(
         actorType: actor.actorType,
         actorId: actor.actorId,
         agentId: actor.agentId,
-        runId: actor.runId,
+        runId: trustedActorRunId,
         action: "issue.reviewers_updated",
         entityType: "issue",
         entityId: issue.id,
@@ -1611,7 +1635,7 @@ export function issueRoutes(
         actorType: actor.actorType,
         actorId: actor.actorId,
         agentId: actor.agentId,
-        runId: actor.runId,
+        runId: trustedActorRunId,
         action: "issue.approvers_updated",
         entityType: "issue",
         entityId: issue.id,
@@ -1639,7 +1663,7 @@ export function issueRoutes(
       comment = await svc.addComment(id, commentBody, {
         agentId: actor.agentId ?? undefined,
         userId: actor.actorType === "user" ? actor.actorId : undefined,
-        runId: actor.runId,
+        runId: trustedActorRunId,
       });
 
       await logActivity(db, {
@@ -1647,7 +1671,7 @@ export function issueRoutes(
         actorType: actor.actorType,
         actorId: actor.actorId,
         agentId: actor.agentId,
-        runId: actor.runId,
+        runId: trustedActorRunId,
         action: "issue.comment_added",
         entityType: "issue",
         entityId: issue.id,
@@ -1944,13 +1968,14 @@ export function issueRoutes(
     if (req.actor.type === "agent" && !checkoutRunId) return;
     const updated = await svc.checkout(id, req.body.agentId, req.body.expectedStatuses, checkoutRunId);
     const actor = getActorInfo(req);
+    const trustedActorRunId = await trustedRunIdForUpdateClearance(req, actor.runId ?? null, issue.companyId);
 
     await logActivity(db, {
       companyId: issue.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
-      runId: actor.runId,
+      runId: trustedActorRunId,
       action: "issue.checked_out",
       entityType: "issue",
       entityId: issue.id,
@@ -1993,23 +2018,24 @@ export function issueRoutes(
     const actorRunId = requireAgentRunId(req, res);
     if (req.actor.type === "agent" && !actorRunId) return;
 
-    const released = await svc.release(
-      id,
-      req.actor.type === "agent" ? req.actor.agentId : undefined,
+    const released = await svc.release(id, {
+      actorAgentId: req.actor.type === "agent" ? req.actor.agentId : null,
       actorRunId,
-    );
+      actorUserId: req.actor.type === "board" ? req.actor.userId : null,
+    });
     if (!released) {
       res.status(404).json({ error: "Issue not found" });
       return;
     }
 
     const actor = getActorInfo(req);
+    const trustedActorRunId = await trustedRunIdForUpdateClearance(req, actor.runId ?? null, released.companyId);
     await logActivity(db, {
       companyId: released.companyId,
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
-      runId: actor.runId,
+      runId: trustedActorRunId,
       action: "issue.released",
       entityType: "issue",
       entityId: released.id,
@@ -2165,6 +2191,7 @@ export function issueRoutes(
     }
 
     const actor = getActorInfo(req);
+    const trustedActorRunId = await trustedRunIdForUpdateClearance(req, actor.runId ?? null, issue.companyId);
     const reopenRequested = req.body.reopen === true;
     const interruptRequested = req.body.interrupt === true;
     const isClosed = issue.status === "done" || issue.status === "cancelled";
@@ -2174,7 +2201,18 @@ export function issueRoutes(
     let currentIssue = issue;
 
     if (reopenRequested && isClosed) {
-      const reopenedIssue = await svc.update(id, { status: "todo" });
+      const reopenedIssue = await svc.update(
+        id,
+        {
+          status: "todo",
+          actorAgentId: actor.agentId ?? null,
+          actorUserId: actor.actorType === "user" ? actor.actorId : null,
+        },
+        {
+          actorAgentId: actor.agentId ?? null,
+          actorRunId: trustedActorRunId,
+        },
+      );
       if (!reopenedIssue) {
         res.status(404).json({ error: "Issue not found" });
         return;
@@ -2188,7 +2226,7 @@ export function issueRoutes(
         actorType: actor.actorType,
         actorId: actor.actorId,
         agentId: actor.agentId,
-        runId: actor.runId,
+        runId: trustedActorRunId,
         action: "issue.updated",
         entityType: "issue",
         entityId: currentIssue.id,
@@ -2218,7 +2256,7 @@ export function issueRoutes(
             actorType: actor.actorType,
             actorId: actor.actorId,
             agentId: actor.agentId,
-            runId: actor.runId,
+            runId: trustedActorRunId,
             action: "heartbeat.cancelled",
             entityType: "heartbeat_run",
             entityId: cancelled.id,
@@ -2231,12 +2269,12 @@ export function issueRoutes(
     const comment = await svc.addComment(id, req.body.body, {
       agentId: actor.agentId ?? undefined,
       userId: actor.actorType === "user" ? actor.actorId : undefined,
-      runId: actor.runId,
+      runId: trustedActorRunId,
     });
 
-    if (actor.runId) {
-      await heartbeat.reportRunActivity(actor.runId).catch((err) =>
-        logger.warn({ err, runId: actor.runId }, "failed to clear detached run warning after issue comment"));
+    if (trustedActorRunId) {
+      await heartbeat.reportRunActivity(trustedActorRunId).catch((err) =>
+        logger.warn({ err, runId: trustedActorRunId }, "failed to clear detached run warning after issue comment"));
     }
 
     await logActivity(db, {
@@ -2244,7 +2282,7 @@ export function issueRoutes(
       actorType: actor.actorType,
       actorId: actor.actorId,
       agentId: actor.agentId,
-      runId: actor.runId,
+      runId: trustedActorRunId,
       action: "issue.comment_added",
       entityType: "issue",
       entityId: currentIssue.id,
